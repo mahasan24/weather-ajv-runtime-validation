@@ -41,50 +41,94 @@ class ExpressServer {
   }
 
   setupMiddleware() {
-    // this.setupAllowedMedia();
     this.app.use(cors());
     this.app.use(bodyParser.json({ limit: '14MB' }));
     this.app.use(express.json());
     this.app.use(express.urlencoded({ extended: false }));
     this.app.use(cookieParser());
 
-
     const spec = loadOpenApiSpec(this.openApiPath);
     const weatherSchema = getWeatherSchema(spec);
 
+    // ── Custom AJV keyword: realisticTemperature ──────────────────────
+    // Registered BEFORE schema compilation (Advanced Task requirement)
     const ajv = new Ajv({ allErrors: true, strict: false });
     addFormats(ajv);
 
-    const validateWeather = ajv.compile(weatherSchema);
+    ajv.addKeyword({
+      keyword: 'realisticTemperature',
+      type: 'number',
+      schemaType: 'boolean',
+      validate: function validateRealistic(schema, data) {
+        if (!schema) return true;
+        return data >= -90 && data <= 60;
+      },
+      errors: false,
+    });
 
+    // Apply custom keyword to the temperature property in the schema
+    const schemaWithKeyword = {
+      ...weatherSchema,
+      properties: {
+        ...weatherSchema.properties,
+        temperature: {
+          ...weatherSchema.properties.temperature,
+          realisticTemperature: true,
+        },
+      },
+    };
+
+    const validateWeather = ajv.compile(schemaWithKeyword);
+
+    // ── AJV Middleware ─────────────────────────────────────────────────
     const weatherValidateMw = (req, res, next) => {
+      // Step A – trace log
+      console.log('AJV middleware executed');
+
       const ok = validateWeather(req.body);
 
-      const t = req.body?.temperature;
-      if (ok && typeof t === 'number' && (t < -60 || t > 60)) {
+      // ── Schema validation errors ───────────────────────────────────
+      if (!ok) {
+        const errors = (validateWeather.errors || []).map(e => {
+          if (e.keyword === 'realisticTemperature') {
+            return {
+              path: '/temperature',
+              message: 'temperature must be between -90 and 60 (realistic range)',
+            };
+          }
+          return {
+            path: e.instancePath || e.schemaPath,
+            message: e.message,
+          };
+        });
         return res.status(400).json({
-          error: "VALIDATION_FAILED",
-          message: "temperature must be between -60 and 60",
-          details: [{ path: "/temperature", message: "out of allowed range" }]
+          error: 'VALIDATION_FAILED',
+          message: 'Invalid weather payload',
+          details: errors,
         });
       }
 
-      if (!ok) {
-        return res.status(400).json({
-          error: "VALIDATION_FAILED",
-          message: "Invalid weather payload",
-          details: (validateWeather.errors || []).map(e => ({
-            path: e.instancePath || e.schemaPath,
-            message: e.message
-          }))
+      // ── Business logic rules (Section 3) ──────────────────────────
+      const { cityCode, temperature } = req.body;
+
+      if (cityCode === 'DXB' && temperature <= 0) {
+        return res.status(422).json({
+          error: 'BUSINESS_RULE_VIOLATION',
+          message: 'Temperature in DXB (Dubai) must be greater than 0°C',
+          details: [{ path: '/temperature', message: 'DXB temperature must be > 0' }],
+        });
+      }
+
+      if (cityCode === 'HEL' && (temperature < -40 || temperature > 40)) {
+        return res.status(422).json({
+          error: 'BUSINESS_RULE_VIOLATION',
+          message: 'Temperature in HEL (Helsinki) must be between -40 and 40°C',
+          details: [{ path: '/temperature', message: 'HEL temperature must be between -40 and 40' }],
         });
       }
 
       next();
     };
-
-    this.app.post('/weather', weatherValidateMw);
-
 
     // Simple test to see that the server is up and responding
     this.app.get('/hello', (req, res) => res.send(`Hello World. path: ${this.openApiPath}`));
@@ -100,21 +144,26 @@ class ExpressServer {
       res.status(200);
       res.json(req.query);
     });
+
+    // ── STEP D: OpenApiValidator is registered FIRST ───────────────────
+    // AJV middleware is below — so it never executes because
+    // OpenApiValidator routes directly to the controller.
     this.app.use(
       OpenApiValidator.middleware({
         apiSpec: this.openApiPath,
         operationHandlers: path.join(__dirname),
         fileUploader: { dest: config.FILE_UPLOAD_PATH },
-
-        validateRequests: false 
+        validateRequests: false,
       }),
     );
+
+    // AJV registered AFTER OpenApiValidator — will be skipped (Step D experiment)
+    this.app.post('/weather', weatherValidateMw);
   }
 
   launch() {
     // eslint-disable-next-line no-unused-vars
     this.app.use((err, req, res, next) => {
-      // format errors
       res.status(err.status || 500).json({
         message: err.message || err,
         errors: err.errors || '',

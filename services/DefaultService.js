@@ -19,15 +19,19 @@ const weatherGET = () => new Promise(
     }
   },
 );
+
 /**
 * Create a weather report
 *
-* weather Weather 
+* weather Weather
 * no response value expected for this operation
 * */
 const weatherPOST = ({ weather }) => new Promise(
   async (resolve, reject) => {
     try {
+      // Step A – trace log
+      console.log('Controller/Service executed');
+
       resolve(Service.successResponse({
         weather,
       }));
